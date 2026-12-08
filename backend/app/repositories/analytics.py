@@ -25,6 +25,21 @@ from collections import defaultdict
 from app.db.models.rollup import DetectionRollup, SolarRollup, CONFIDENCE_BUCKETS
 from app.db.models.species import Species
 from app.db.models.weather import Weather
+from app.db.models.setting import Setting
+
+# Edges of the temperature-impact bins. Values below the first edge and at or
+# above the last get open-ended bins ("< 0°F", "> 90°F").
+TEMP_BIN_EDGES_F = [0, 20, 32, 50, 60, 70, 80, 90]
+TEMP_BIN_EDGES_C = [-10, 0, 5, 10, 15, 20, 25, 30]
+
+
+def _temperature_bin_labels(edges: List[int], unit: str) -> List[str]:
+    """Bin labels in display order, e.g. ['< 0°F', '0-20°F', ..., '> 90°F']."""
+    return (
+        [f'< {edges[0]}{unit}']
+        + [f'{lo} to {hi}{unit}' if lo < 0 else f'{lo}-{hi}{unit}' for lo, hi in zip(edges, edges[1:])]
+        + [f'> {edges[-1]}{unit}']
+    )
 
 # Species listed in a dawn/dusk chorus bar's hover tooltip.
 CHORUS_TOP_SPECIES = 10
@@ -63,6 +78,11 @@ class AnalyticsRepository:
 
     def __init__(self, db: Session):
         self.db = db
+
+    def _temperature_unit(self) -> str:
+        """The `temperature_unit` setting: 'metric' (°C) or 'imperial' (°F, the default)."""
+        row = self.db.query(Setting.value).filter(Setting.key == 'temperature_unit').first()
+        return 'metric' if row and row.value == 'metric' else 'imperial'
 
     # ------------------------------------------------------------------
     # Shared query helpers
@@ -624,18 +644,16 @@ class AnalyticsRepository:
         results: List[dict] = []
 
         if analysis_type == 'temperature':
-            temp_bin = case(
-                (Weather.temp_avg < 0, '< 0°F'),
-                (and_(Weather.temp_avg >= 0, Weather.temp_avg < 20), '0-20°F'),
-                (and_(Weather.temp_avg >= 20, Weather.temp_avg < 32), '20-32°F'),
-                (and_(Weather.temp_avg >= 32, Weather.temp_avg < 50), '32-50°F'),
-                (and_(Weather.temp_avg >= 50, Weather.temp_avg < 60), '50-60°F'),
-                (and_(Weather.temp_avg >= 60, Weather.temp_avg < 70), '60-70°F'),
-                (and_(Weather.temp_avg >= 70, Weather.temp_avg < 80), '70-80°F'),
-                (and_(Weather.temp_avg >= 80, Weather.temp_avg < 90), '80-90°F'),
-                (Weather.temp_avg >= 90, '> 90°F'),
-                else_=None
-            ).label('temp_bin')
+            metric = self._temperature_unit() == 'metric'
+            # Weather.temp_avg is stored in °F; bin in the unit the user chose.
+            temp = (Weather.temp_avg - 32) * 5.0 / 9.0 if metric else Weather.temp_avg
+            edges, unit = (TEMP_BIN_EDGES_C, '°C') if metric else (TEMP_BIN_EDGES_F, '°F')
+            bin_order = _temperature_bin_labels(edges, unit)
+            whens = [(temp < edges[0], bin_order[0])]
+            for i, (lo, hi) in enumerate(zip(edges, edges[1:]), start=1):
+                whens.append((and_(temp >= lo, temp < hi), bin_order[i]))
+            whens.append((temp >= edges[-1], bin_order[-1]))
+            temp_bin = case(*whens, else_=None).label('temp_bin')
 
             rows = (
                 daily_query(temp_bin)
@@ -651,8 +669,6 @@ class AnalyticsRepository:
                 bin_stats[row.temp_bin]['total'] += int(row.detection_count)
                 bin_stats[row.temp_bin]['days'] += 1
 
-            bin_order = ['< 0°F', '0-20°F', '20-32°F', '32-50°F', '50-60°F',
-                         '60-70°F', '70-80°F', '80-90°F', '> 90°F']
             for label in bin_order:
                 if label in bin_stats:
                     stats = bin_stats[label]
